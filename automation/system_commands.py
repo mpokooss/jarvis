@@ -1,23 +1,30 @@
-from langchain_core.tools import tool
-import time
-import pywhatkit
-from AppOpener import open as open_app
+import ctypes
 import os
-import pyautogui
 import subprocess
+import time
+
+import pyautogui
+import pygetwindow as gw
+from AppOpener import open as open_app
+from langchain_core.tools import tool
+
 
 @tool
 def launch_application(app_name: str) -> str:
     """
-    Use this tool to open ANY application on the computer by its name 
+    Use this tool to open ANY application on the computer by its name
     (e.g., Spotify, Calculator, Word, Chrome).
     """
+    app_name = app_name.strip()
+    if not app_name:
+        return "Please specify an application name, Sir."
+
     try:
-        # Η match_closest=True βοηθάει αν το AI κάνει κάποιο μικρό ορθογραφικό!
-        open_app(app_name, match_closest=True)
+        open_app(app_name, match_closest=True, output=False, throw_error=True)
         return f"Sir, I have launched {app_name}."
     except Exception as e:
-        return f"I encountered an error trying to open {app_name}: {str(e)}"
+        return f"I encountered an error trying to open '{app_name}': {str(e)}"
+
 
 @tool
 def control_volume(action: str, amount: int = 5) -> str:
@@ -26,14 +33,19 @@ def control_volume(action: str, amount: int = 5) -> str:
     Action can be ONLY 'up' or 'down'. Do not use this tool to mute.
     """
     try:
-        # Κάθε πάτημα αλλάζει τον ήχο κατά 2% στα Windows
-        key = 'volumeup' if action == 'up' else 'volumedown'
-        for _ in range(amount):
+        normalized_action = action.strip().lower()
+        if normalized_action not in {"up", "down"}:
+            return "Invalid volume action. Use only 'up' or 'down'."
+
+        steps = max(1, min(int(amount), 20))
+        key = "volumeup" if normalized_action == "up" else "volumedown"
+        for _ in range(steps):
             pyautogui.press(key)
-            
-        return f"Sir, the volume has been turned {action}."
+
+        return f"Sir, the volume has been turned {normalized_action}."
     except Exception as e:
         return f"Error adjusting volume: {str(e)}"
+
 
 @tool
 def mute_system() -> str:
@@ -41,10 +53,11 @@ def mute_system() -> str:
     Use this tool to instantly mute or unmute the system volume.
     """
     try:
-        pyautogui.press('volumemute')
+        pyautogui.press("volumemute")
         return "Sir, the system volume has been toggled (muted/unmuted)."
     except Exception as e:
         return f"Error toggling mute: {str(e)}"
+
 
 @tool
 def control_media(action: str) -> str:
@@ -53,61 +66,67 @@ def control_media(action: str) -> str:
     Action must be strictly one of: 'playpause', 'nexttrack', or 'prevtrack'.
     """
     try:
-        if action == 'playpause':
-            pyautogui.press('playpause')
-            return "Sir, I have toggled the playback."
-        elif action == 'nexttrack':
-            pyautogui.press('nexttrack')
-            return "Sir, skipping to the next track."
-        elif action == 'prevtrack':
-            pyautogui.press('prevtrack')
-            return "Sir, returning to the previous track."
-        return "Unknown media command, Sir."
+        normalized_action = action.strip().lower()
+        messages = {
+            "playpause": "Sir, I have toggled the playback.",
+            "nexttrack": "Sir, skipping to the next track.",
+            "prevtrack": "Sir, returning to the previous track.",
+        }
+        if normalized_action not in messages:
+            return "Unknown media command, Sir. Use 'playpause', 'nexttrack', or 'prevtrack'."
+
+        pyautogui.press(normalized_action)
+        return messages[normalized_action]
     except Exception as e:
         return f"Error controlling media: {str(e)}"
 
+
 @tool
-def press_shortcut(keys: str) -> str:
+def press_shortcut(keys: str, target_window: str = "") -> str:
     """
-    Use this tool to execute keyboard shortcuts in the currently active foreground application.
-    Provide the keys separated by a plus sign (+). 
+    Use this tool to execute keyboard shortcuts in an application.
+    Provide the keys separated by a plus sign (+).
     Examples: 'ctrl+t' (new tab), 'ctrl+w' (close tab), 'space' (play/pause video), 'enter'.
+    Optionally pass target_window (e.g., 'Chrome', 'Spotify') to focus that window first.
     """
     try:
-        # Split the string (e.g., "ctrl+t") into a list (["ctrl", "t"])
-        key_list = [k.strip().lower() for k in keys.split('+')]
-        
-        # Unpack the list into the hotkey function
+        allowed_keys = {
+            "ctrl", "alt", "shift", "tab", "enter", "space", "esc",
+            "escape", "backspace", "delete", "home", "end", "pageup", "pagedown",
+            "up", "down", "left", "right", "a", "c", "v", "x", "z", "y", "s",
+            "t", "w", "n", "r", "f", "p", "l",
+        }
+        key_list = [k.strip().lower() for k in keys.split("+") if k.strip()]
+
+        if not key_list or any(key not in allowed_keys for key in key_list):
+            return "Shortcut rejected. It contains unsupported or restricted keys."
+
+        # Αν δόθηκε συγκεκριμένο παράθυρο, φέρτο μπροστά
+        target_window = target_window.strip()
+        if target_window:
+            matches = [
+                w for w in gw.getAllWindows()
+                if target_window.lower() in w.title.lower() and "j.a.r.v.i.s" not in w.title.lower()
+            ]
+            if not matches:
+                return f"Could not find an open window matching '{target_window}', Sir."
+            win = matches[0]
+            if win.isMinimized:
+                win.restore()
+            win.activate()
+            time.sleep(0.25)
+        else:
+            # Αλλιώς, αν ενεργό είναι το παράθυρο του Jarvis, ελαχιστοποίησέ το
+            # ώστε η συντόμευση να πάει στο προηγούμενο ενεργό παράθυρο
+            active = gw.getActiveWindow()
+            if active and "j.a.r.v.i.s" in active.title.lower():
+                active.minimize()
+                time.sleep(0.3)
+
         pyautogui.hotkey(*key_list)
-        return f"Sir, I have executed the shortcut: {keys}."
+        return f"Sir, I have executed the shortcut: {'+'.join(key_list)}."
     except Exception as e:
         return f"Error pressing shortcut: {str(e)}"
-    
-@tool    
-def play_spotify(search_query: str) -> str:
-    """
-    Use this tool to search and automatically play a specific song, artist, or playlist on Spotify.
-    Provide the name of the song, artist, or playlist as the search_query.
-    """
-    try:
-        # Αντικαθιστούμε τα κενά με %20 για να είναι έγκυρο το URL/URI
-        formatted_query = search_query.replace(" ", "%20")
-        
-        # Ανοίγει το Spotify απευθείας στη σελίδα της αναζήτησης για αυτό που ζητήσαμε
-        os.startfile(f"spotify:search:{formatted_query}")
-        
-        # Περιμένουμε 2.5 δευτερόλεπτα να φορτώσει η εφαρμογή και τα αποτελέσματα
-        time.sleep(2.5)
-        
-        # Στο Spotify Desktop, όταν κάνεις search μέσω URI, το πρώτο αποτέλεσμα είναι ήδη επιλεγμένο.
-        # Πατώντας Enter δύο φορές, ξεκινάει η αναπαραγωγή!
-        pyautogui.press('enter')
-        time.sleep(0.5)
-        pyautogui.press('enter')
-        
-        return f"Sir, I have searched for '{search_query}' on Spotify and initiated playback."
-    except Exception as e:
-        return f"I encountered an error trying to play '{search_query}' on Spotify: {str(e)}"
 
 @tool
 def play_youtube(search_query: str) -> str:
@@ -115,12 +134,19 @@ def play_youtube(search_query: str) -> str:
     Use this tool to play any song, video, or playlist on YouTube.
     Provide the video name or artist as the search_query (e.g., 'drake hotline bling', 'lofi beats').
     """
+    cleaned_query = search_query.strip()
+    if not cleaned_query:
+        return "Please provide a video or song name for YouTube, Sir."
+
     try:
-        # Η pywhatkit αναλαμβάνει να βρει το πιο σχετικό βίντεο και να το παίξει αυτόματα στον browser σου!
-        pywhatkit.playonyt(search_query)
-        return f"Sir, I have searched for '{search_query}' on YouTube. It should be playing now."
+        # Lazy import ώστε η εφαρμογή να μην κρασάρει στην εκκίνηση χωρίς internet
+        import pywhatkit
+
+        pywhatkit.playonyt(cleaned_query)
+        return f"Sir, I have searched for '{cleaned_query}' on YouTube. It should be playing now."
     except Exception as e:
-        return f"I encountered an error trying to play '{search_query}' on YouTube: {str(e)}"
+        return f"I encountered an error trying to play '{cleaned_query}' on YouTube: {str(e)}"
+
 
 @tool
 def system_power(action: str) -> str:
@@ -129,14 +155,20 @@ def system_power(action: str) -> str:
     Action can be 'lock', 'sleep', or 'shutdown'.
     """
     try:
-        if action == 'lock':
-            # subprocess.run is the modern, secure replacement for os.system
+        normalized_action = action.strip().lower()
+        if normalized_action not in {"lock", "sleep", "shutdown"}:
+            return "Unknown power command, Sir. Use 'lock', 'sleep', or 'shutdown'."
+
+        if normalized_action == "lock":
             subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], check=True)
             return "The workstation has been locked, Sir."
-        elif action == 'sleep':
-            subprocess.run(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], check=True)
+        if normalized_action == "sleep":
+            # SetSuspendState(bHibernate=False, bForce=True, bWakeupEventsDisabled=False)
+            ok = ctypes.windll.powrprof.SetSuspendState(False, True, False)
+            if not ok:
+                return "Failed to enter sleep mode, Sir."
             return "Entering sleep mode, Sir."
-        elif action == 'shutdown':
+        if normalized_action == "shutdown":
             subprocess.run(["shutdown", "/s", "/t", "0"], check=True)
             return "Shutting down the system. Goodbye, Sir."
         return "Unknown power command, Sir."
@@ -145,22 +177,25 @@ def system_power(action: str) -> str:
     except Exception as e:
         return f"Error: {str(e)}"
 
+
 @tool
 def open_settings(setting_name: str) -> str:
     """
     Use this tool to instantly open specific Windows settings like 'bluetooth', 'wifi', or 'display'.
     """
     try:
-        if setting_name == 'bluetooth':
-            # os.startfile is the safest native way to open Windows URIs
-            os.startfile("ms-settings:bluetooth")
-            return "Sir, the Bluetooth settings panel is now open on your screen."
-        elif setting_name == 'wifi':
-            os.startfile("ms-settings:network-wifi")
-            return "Sir, I have opened the Wi-Fi settings."
-        elif setting_name == 'display':
-            os.startfile("ms-settings:display")
-            return "Sir, the display settings are open."
-        return "I cannot find that setting panel, Sir."
+        normalized = setting_name.strip().lower()
+        settings_map = {
+            "bluetooth": ("ms-settings:bluetooth", "Sir, the Bluetooth settings panel is now open on your screen."),
+            "wifi": ("ms-settings:network-wifi", "Sir, I have opened the Wi-Fi settings."),
+            "wi-fi": ("ms-settings:network-wifi", "Sir, I have opened the Wi-Fi settings."),
+            "display": ("ms-settings:display", "Sir, the display settings are open."),
+        }
+        if normalized not in settings_map:
+            return "I cannot find that setting panel, Sir. Supported: bluetooth, wifi, display."
+
+        uri, message = settings_map[normalized]
+        os.startfile(uri)
+        return message
     except Exception as e:
         return f"Error opening settings: {str(e)}"

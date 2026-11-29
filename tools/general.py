@@ -1,11 +1,11 @@
-from langchain_core.tools import tool
 from datetime import datetime
+from langchain_core.tools import tool
+
 
 @tool
-def get_time(query: str = "") -> str:
+def get_time() -> str:
     """
-    Επιστρέφει την τρέχουσα ημερομηνία και ώρα. 
-    Κάλεσε αυτό το εργαλείο ΠΑΝΤΑ όταν ο χρήστης ρωτάει τι ώρα είναι, τι μέρα έχουμε ή ποια είναι η ημερομηνία.
+    Returns the current date and time.
+    ALWAYS call this tool when the user asks what time it is, what day it is, or for the current date.
     """
-    now = datetime.now()
-    return now.strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")

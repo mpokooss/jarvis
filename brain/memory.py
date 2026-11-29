@@ -1,48 +1,119 @@
+import copy
 import json
-import os
+from pathlib import Path
 from langchain_core.tools import tool
 
-# Το αρχείο που θα αποθηκεύονται τα δεδομένα σου (θα δημιουργηθεί αυτόματα)
-PROFILE_FILE = "profile.json"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PROFILE_FILE = PROJECT_ROOT / "profile.json"
 
-def load_profile():
-    """Φορτώνει το προφίλ του χρήστη. Αν δεν υπάρχει, δημιουργεί ένα βασικό."""
-    if os.path.exists(PROFILE_FILE):
-        with open(PROFILE_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    
-    # Το αρχικό "κενό" προφίλ
-    return {
-        "Ονομα": "Άγνωστο",
-        "Ενδιαφεροντα": [],
-        "Γεγονοτα": []
-    }
+SCALAR_CATEGORIES = {"Name", "Age", "Location", "Occupation"}
+LIST_CATEGORIES = {
+    "Interests",
+    "Facts",
+    "Hobbies",
+    "Skills",
+    "Preferences",
+    "Goals",
+    "Achievements",
+    "Languages",
+    "Education",
+    "Family",
+    "Friends",
+    "Pets",
+    "Health",
+    "Favorites",
+    "Experiences",
+    "Personality Traits",
+    "Values",
+    "Beliefs",
+    "Cultural Background",
+}
+ALLOWED_CATEGORIES = SCALAR_CATEGORIES | LIST_CATEGORIES
+CATEGORY_LOOKUP = {cat.lower(): cat for cat in ALLOWED_CATEGORIES}
+
+DEFAULT_PROFILE = {
+    "Name": "Unknown",
+    "Interests": [],
+    "Facts": [],
+    "Age": None,
+    "Location": None,
+    "Occupation": None,
+    "Hobbies": [],
+    "Skills": [],
+    "Preferences": [],
+    "Goals": [],
+    "Achievements": [],
+    "Languages": [],
+    "Education": [],
+    "Family": [],
+    "Friends": [],
+    "Pets": [],
+    "Health": [],
+    "Favorites": [],
+    "Experiences": [],
+    "Personality Traits": [],
+    "Values": [],
+    "Beliefs": [],
+    "Cultural Background": [],
+}
+
+
+def load_profile() -> dict:
+    """Loads the user profile safely. Falls back to defaults if missing or corrupted."""
+    profile = copy.deepcopy(DEFAULT_PROFILE)
+
+    if PROFILE_FILE.exists():
+        try:
+            with open(PROFILE_FILE, "r", encoding="utf-8") as f:
+                saved_profile = json.load(f)
+            if isinstance(saved_profile, dict):
+                profile.update(saved_profile)
+        except (json.JSONDecodeError, OSError) as e:
+            print(f"[Memory System Warning]: Could not read profile.json ({e}). Using defaults.")
+
+    for category in LIST_CATEGORIES:
+        value = profile.get(category)
+        if value is None:
+            profile[category] = []
+        elif not isinstance(value, list):
+            profile[category] = [str(value)]
+
+    return profile
+
 
 @tool
 def update_memory(category: str, information: str) -> str:
     """
-    Χρησιμοποίησε αυτό το εργαλείο ΠΑΝΤΑ όταν ο χρήστης σου λέει κάτι σημαντικό για τον εαυτό του 
-    (π.χ. το όνομά του, τη δουλειά του, τι του αρέσει) για να το αποθηκεύσεις μόνιμα στη μνήμη σου.
-    Κατηγορίες (category) που δέχεσαι: 'Ονομα', 'Ενδιαφεροντα', 'Γεγονοτα'.
+    Use this tool ALWAYS when the user tells you something important about themselves
+    (e.g., their name, their job, what they like) to save it permanently in your memory.
+    Accepted categories: 'Name', 'Interests', 'Facts', 'Age', 'Location', 'Occupation',
+    'Hobbies', 'Skills', 'Preferences', 'Goals', 'Achievements', 'Languages', 'Education',
+    'Family', 'Friends', 'Pets', 'Health', 'Favorites', 'Experiences', 'Personality Traits',
+    'Values', 'Beliefs', 'Cultural Background'.
     """
-    print(f"[Σύστημα Μνήμης]: Νέα εγγραφή -> Κατηγορία: {category} | Πληροφορία: {information}")
-    
-    profile = load_profile()
-    
-    # Ενημέρωση των δεδομένων
-    if category == "Ονομα":
-        profile["Ονομα"] = information
-    elif category in ["Ενδιαφεροντα", "Γεγονοτα"]:
-        if information not in profile[category]:
-            profile[category].append(information)
-    else:
-        # Αν το AI φανταστεί δική του κατηγορία, τη φτιάχνουμε
-        if category not in profile:
-            profile[category] = []
-        profile[category].append(information)
+    canonical_category = CATEGORY_LOOKUP.get(category.strip().lower())
+    information = information.strip()
 
-    # Αποθήκευση πίσω στο JSON
-    with open(PROFILE_FILE, "w", encoding="utf-8") as f:
-        json.dump(profile, f, ensure_ascii=False, indent=4)
-        
-    return "Η πληροφορία αποθηκεύτηκε επιτυχώς στη μόνιμη μνήμη."
+    if not canonical_category:
+        return f"Memory update rejected. Accepted categories are: {', '.join(sorted(ALLOWED_CATEGORIES))}."
+
+    if not information:
+        return "Memory update rejected. Information cannot be empty."
+
+    print(f"[Memory System]: New entry -> Category: {canonical_category} | Info: {information}")
+
+    profile = load_profile()
+
+    if canonical_category in SCALAR_CATEGORIES:
+        profile[canonical_category] = information
+    elif canonical_category in LIST_CATEGORIES:
+        if information not in profile[canonical_category]:
+            profile[canonical_category].append(information)
+
+    try:
+        with open(PROFILE_FILE, "w", encoding="utf-8") as f:
+            json.dump(profile, f, ensure_ascii=False, indent=4)
+    except OSError as e:
+        return f"Failed to save memory to disk: {str(e)}"
+
+    return "The information was successfully saved to permanent memory."

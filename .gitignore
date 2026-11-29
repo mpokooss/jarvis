@@ -1,0 +1,20 @@
+# Virtual environment
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.log
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets & personal data
+.env
+profile.json
+.spotify_cache
+# Temporary audio files
+temp_response.mp3
+jarvis_planner.db
+*.pyc
