@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CACHE_PATH = PROJECT_ROOT / ".spotify_cache"
-SCOPES = "user-read-playback-state user-modify-playback-state user-read-currently-playing"
+SCOPES = "user-read-playback-state user-modify-playback-state user-read-currently-playing user-library-modify"
 
 DEVICE_TYPE_ALIASES = {
     "tv": "tv",
@@ -85,7 +85,7 @@ def _get_spotify_client() -> spotipy.Spotify:
 
 
 def _find_device(sp: spotipy.Spotify, device_name: str = ""):
-    devices = sp.devices().get("devices", [])
+    devices = (sp.devices() or {}).get("devices", [])
     if not devices:
         return None, []
 
@@ -170,7 +170,7 @@ def get_spotify_devices() -> str:
     """
     try:
         sp = _get_spotify_client()
-        devices = sp.devices().get("devices", [])
+        devices = (sp.devices() or {}).get("devices", [])
         if not devices:
             return (
                 "No available Spotify Connect devices were found. "
@@ -237,7 +237,7 @@ def play_spotify(
 
         items = []
         for q in queries_to_try:
-            results = sp.search(q=q, type=search_type, limit=10)
+            results = sp.search(q=q, type=search_type, limit=10) or {}
             raw_items = results.get(f"{search_type}s", {}).get("items", [])
             found = [it for it in raw_items if it]
             if found:
@@ -313,3 +313,136 @@ def transfer_spotify_playback(device_name: str, auto_play: bool = True) -> str:
         return f"Spotify API error: {e.msg}"
     except Exception as e:
         return f"Error transferring Spotify playback: {str(e)}"
+
+@tool
+def control_spotify_playback(
+    action: str,
+    volume_percent: int = -1,
+    device_name: str = "",
+) -> str:
+    """
+    Use this tool to control current Spotify playback.
+    - action: one of 'pause', 'resume', 'next', 'previous', 'volume', 'shuffle_on', 'shuffle_off'.
+    - volume_percent: integer 0-100 (required only when action is 'volume').
+    - device_name: optional target device name or type.
+    """
+    act = action.strip().lower()
+    try:
+        sp = _get_spotify_client()
+        target_device, all_devices = _find_device(sp, device_name)
+        if not all_devices or target_device is None:
+            return "No active Spotify device found."
+
+        dev_id = target_device["id"]
+        if act == "pause":
+            sp.pause_playback(device_id=dev_id)
+            return f"Paused Spotify on '{target_device['name']}'."
+        if act == "resume":
+            sp.start_playback(device_id=dev_id)
+            return f"Resumed Spotify on '{target_device['name']}'."
+        if act == "next":
+            sp.next_track(device_id=dev_id)
+            return "Skipped to the next track."
+        if act == "previous":
+            sp.previous_track(device_id=dev_id)
+            return "Went back to the previous track."
+        if act == "volume":
+            vol = max(0, min(100, int(volume_percent)))
+            sp.volume(vol, device_id=dev_id)
+            return f"Set Spotify volume to {vol}% on '{target_device['name']}'."
+        if act == "shuffle_on":
+            sp.shuffle(True, device_id=dev_id)
+            return "Shuffle enabled."
+        if act == "shuffle_off":
+            sp.shuffle(False, device_id=dev_id)
+            return "Shuffle disabled."
+
+        return f"Unsupported action '{action}'."
+    except SpotifyException as e:
+        return f"Spotify API error: {e.msg}"
+    except Exception as e:
+        return f"Error controlling Spotify: {str(e)}"
+
+
+@tool
+def add_to_spotify_queue(
+    query: str,
+    artist: str = "",
+    device_name: str = "",
+) -> str:
+    """
+    Use this tool to search for a track and add it to the Spotify playback queue.
+    """
+    cleaned_query = query.strip()
+    cleaned_artist = artist.strip()
+    if not cleaned_query:
+        return "Please provide a song title to add to the queue."
+
+    try:
+        sp = _get_spotify_client()
+        target_device, all_devices = _find_device(sp, device_name)
+        if not all_devices or target_device is None:
+            return "No active Spotify device found to add to queue."
+
+        q = f"{cleaned_query} {cleaned_artist}".strip()
+        results = sp.search(q=q, type="track", limit=5) or {}
+        items = [it for it in results.get("tracks", {}).get("items", []) if it]
+        if not items:
+            return f"No track found on Spotify for '{cleaned_query}'."
+
+        item = max(
+            enumerate(items),
+            key=lambda pair: _score_spotify_item(
+                pair[1], pair[0], len(items), cleaned_query, cleaned_artist
+            ),
+        )[1]
+
+        sp.add_to_queue(item["uri"], device_id=target_device["id"])
+        artists = ", ".join(a["name"] for a in item.get("artists") or [])
+        return f"Added '{item['name']}' by {artists} to the Spotify queue."
+    except SpotifyException as e:
+        return f"Spotify API error: {e.msg}"
+    except Exception as e:
+        return f"Error adding to Spotify queue: {str(e)}"
+
+
+@tool
+def get_spotify_now_playing() -> str:
+    """
+    Use this tool to check what song is currently playing on Spotify.
+    """
+    try:
+        sp = _get_spotify_client()
+        current = sp.current_playback()
+        if not current or not current.get("item"):
+            return "Nothing is currently playing on Spotify."
+
+        item = current["item"]
+        title = item.get("name", "Unknown")
+        artists = ", ".join(a["name"] for a in item.get("artists") or [])
+        device = (current.get("device") or {}).get("name", "Unknown device")
+        state = "Playing" if current.get("is_playing") else "Paused"
+        return f"{state}: '{title}' by {artists} on '{device}'."
+    except Exception as e:
+        return f"Error checking Spotify playback: {str(e)}"
+
+
+@tool
+def save_current_spotify_track() -> str:
+    """
+    Use this tool to save (like) the currently playing Spotify track to the user's Liked Songs.
+    """
+    try:
+        sp = _get_spotify_client()
+        current = sp.current_playback()
+        if not current or not current.get("item"):
+            return "Nothing is currently playing on Spotify to save."
+
+        item = current["item"]
+        sp.current_user_saved_tracks_add([item["id"]])
+        artists = ", ".join(a["name"] for a in item.get("artists") or [])
+        return f"Saved '{item['name']}' by {artists} to your Liked Songs."
+    except SpotifyException as e:
+        return f"Spotify API error: {e.msg}"
+    except Exception as e:
+        return f"Error saving track: {str(e)}"

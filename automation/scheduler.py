@@ -3,12 +3,13 @@ import logging
 import sys
 import threading
 import time
+import os
 from datetime import datetime, timedelta
 from typing import Callable, Optional
 
 from automation.notifications import send_windows_notification
 from automation.telegram_bot import send_telegram_message
-from brain.planner_db import init_db, list_task_records, mark_task_notified
+from brain.planner_db import init_db, list_task_records, mark_task_notified, get_sync_state, set_sync_state
 from brain.time_utils import now_local
 from tools.apple_calendar import (
     AppleCalendarAuthError,
@@ -26,7 +27,32 @@ logger = logging.getLogger(__name__)
 
 IMAP_CHECK_INTERVAL_SECONDS = 600  # 10 λεπτά
 DEADLINE_CHECK_INTERVAL_SECONDS = 60  # 1 λεπτό
+MORNING_BRIEFING_HOUR = 9
+MORNING_BRIEFING_STATE_KEY = "last_morning_briefing_date"
 
+def build_morning_briefing() -> str:
+    """Συγκεντρώνει καιρό, εκκρεμή tasks και τελευταίες ενημερώσεις eClass (0 tokens)."""
+    from tools.eclass_imap import format_eclass_updates_summary
+    from tools.planner import format_tasks_summary
+    from tools.weather import get_weather
+
+    today_str = now_local().strftime("%d/%m/%Y")
+    city = os.getenv("BRIEFING_CITY", "Patras")
+
+    try:
+        weather_info = get_weather.invoke({"location": city})
+    except Exception:
+        weather_info = "Δεν ήταν δυνατή η λήψη καιρού."
+
+    tasks_info = format_tasks_summary(status="pending", category="all")
+    eclass_info = format_eclass_updates_summary(kind="all", limit=3)
+
+    return (
+        f"☀️ Καλημέρα Sir! Πρωινό Briefing ({today_str})\n\n"
+        f"🌤️ Καιρός:\n{weather_info}\n\n"
+        f"📋 Εκκρεμείς εργασίες & υπενθυμίσεις:\n{tasks_info}\n\n"
+        f"🎓 Τελευταία από eClass:\n{eclass_info}"
+    )
 
 class JarvisScheduler:
     def __init__(
@@ -46,6 +72,24 @@ class JarvisScheduler:
         self._imap_disabled_due_to_auth = False
         self._eclass_cal_disabled_due_to_auth = False
         self._apple_cal_disabled_due_to_auth = False
+
+    def _check_morning_briefing(self) -> None:
+        now = now_local()
+        if now.hour != MORNING_BRIEFING_HOUR:
+            return
+
+        today_key = now.strftime("%Y-%m-%d")
+        if get_sync_state(MORNING_BRIEFING_STATE_KEY) == today_key:
+            return
+
+        try:
+            briefing_text = build_morning_briefing()
+            sent = send_telegram_message(briefing_text)
+            if sent:
+                set_sync_state(MORNING_BRIEFING_STATE_KEY, today_key)
+                logger.info("Morning briefing sent for %s.", today_key)
+        except Exception as e:
+            logger.warning("Scheduler morning briefing warning: %s", e)
 
     def start(self) -> None:
         init_db()
@@ -212,6 +256,7 @@ class JarvisScheduler:
                 self._sync_apple_calendar()
                 self._check_deadlines()
                 self._check_eclass_imap()
+                self._check_morning_briefing()
             except Exception as e:
                 logger.exception("Scheduler loop error: %s", e)
 

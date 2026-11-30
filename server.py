@@ -5,7 +5,7 @@ import threading
 
 # Ενεργοποιεί αυτόματα headless mode (χωρίς GUI, χωρίς Windows tools, ασφαλές Spotify OAuth)
 os.environ.setdefault("HEADLESS", "true")
-
+from automation.siri_api import SiriAPIServer
 from automation.scheduler import JarvisScheduler
 from automation.telegram_bot import TelegramBridge, is_telegram_configured
 from brain.agent import create_jarvis_agent
@@ -30,6 +30,10 @@ def run_server() -> None:
         on_chat_alert=None,
         enable_windows_notifications=False,
     )
+
+    siri_api = SiriAPIServer(process_command_callback=ask_jarvis)
+    siri_api.start()
+
     telegram_bridge = TelegramBridge(
         process_command_callback=ask_jarvis,
         on_gui_log=None,

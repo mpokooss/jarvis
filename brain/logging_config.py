@@ -13,6 +13,7 @@ SENSITIVE_ENV_VARS = (
     "UPNET_PASSWORD",
     "IMAP_PASSWORD",
     "SPOTIPY_CLIENT_SECRET",
+    "SIRI_API_KEY",
 )
 
 
@@ -80,4 +81,4 @@ def setup_logging(level: int = logging.INFO) -> None:
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 
-    root._jarvis_configured = True
+    setattr(root, "_jarvis_configured", True)

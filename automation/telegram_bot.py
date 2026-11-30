@@ -3,11 +3,11 @@ import logging
 import os
 import threading
 import time
-from typing import Callable, Optional
-
 import requests
-from dotenv import load_dotenv
+import shutil
 
+from typing import Callable, Optional
+from dotenv import load_dotenv
 from brain.logging_config import redact_secrets
 from brain.planner_db import (
     count_eclass_updates,
@@ -26,6 +26,35 @@ logger = logging.getLogger(__name__)
 TELEGRAM_API_BASE = "https://api.telegram.org/bot{token}/{method}"
 UPDATE_OFFSET_KEY = "telegram_last_update_id"
 
+
+def transcribe_telegram_voice(file_id: str, bot_token: str) -> str:
+    """Κατεβάζει φωνητικό μήνυμα από το Telegram και το μετατρέπει σε κείμενο με Groq Whisper."""
+    groq_api_key = os.getenv("GROQ_API_KEY")
+    if not groq_api_key:
+        raise ValueError("Λείπει το GROQ_API_KEY από το .env")
+
+    # 1. Βρίσκουμε το file_path από το Telegram
+    file_info_url = f"https://api.telegram.org/bot{bot_token}/getFile"
+    file_info = requests.get(file_info_url, params={"file_id": file_id}, timeout=15).json()
+    file_path = file_info["result"]["file_path"]
+
+    # 2. Κατεβάζουμε το αρχείο ήχου (.ogg) στη μνήμη
+    download_url = f"https://api.telegram.org/file/bot{bot_token}/{file_path}"
+    audio_bytes = requests.get(download_url, timeout=30).content
+
+    # 3. Το στέλνουμε στο Groq Whisper για μετατροπή σε κείμενο
+    groq_url = "https://api.groq.com/openai/v1/audio/transcriptions"
+    headers = {"Authorization": f"Bearer {groq_api_key}"}
+    files = {"file": ("voice.ogg", audio_bytes, "audio/ogg")}
+    data = {
+        "model": "whisper-large-v3-turbo",
+        # Αν μιλάς σχεδόν μόνο ελληνικά, μπορείς να ξεσχολιάσεις την από κάτω γραμμή:
+        # "language": "el",
+    }
+
+    resp = requests.post(groq_url, headers=headers, files=files, data=data, timeout=30)
+    resp.raise_for_status()
+    return resp.json().get("text", "").strip()
 
 def is_telegram_configured() -> bool:
     return bool(os.getenv("TELEGRAM_BOT_TOKEN") and os.getenv("TELEGRAM_CHAT_ID"))
@@ -101,6 +130,35 @@ def send_telegram_message(
 
     return success
 
+def send_telegram_audio(
+    file_path: str,
+    title: str = "",
+    reply_to_message_id: Optional[int] = None,
+) -> bool:
+    """Στέλνει αρχείο ήχου (MP3) στο Telegram chat."""
+    token, chat_id = _get_credentials()
+    if not (token and chat_id):
+        return False
+
+    endpoint = TELEGRAM_API_BASE.format(token=token, method="sendAudio")
+    data = {"chat_id": chat_id}
+    if title:
+        data["title"] = title
+    if reply_to_message_id:
+        data["reply_to_message_id"] = str(reply_to_message_id)
+    
+    try:
+        with open(file_path, "rb") as audio_file:
+            files = {"audio": (os.path.basename(file_path), audio_file, "audio/mpeg")}
+            resp = requests.post(endpoint, data=data, files=files, timeout=120)
+            if not resp.ok:
+                logger.warning("Telegram sendAudio warning: HTTP %s", resp.status_code)
+                return False
+            return True
+    except Exception as e:
+        logger.warning("Telegram sendAudio error: %s", redact_secrets(str(e)))
+        return False
+
 
 def _send_typing_action(token: str, chat_id: str) -> None:
     try:
@@ -159,6 +217,8 @@ class TelegramBridge:
                 "/eclass — Τελευταίες 5 ανακοινώσεις/μηνύματα eClass\n"
                 "/sync — Χειροκίνητος συγχρονισμός eClass + IMAP + Apple Calendar\n"
                 "/status — Κατάσταση συστήματος & uptime\n\n"
+                "/briefing — Πρωινό briefing με υπενθυμίσεις, καιρικές συνθήκες, ειδήσεις\n" \
+                "/mp3 <YouTube link> — Κατεβάζει και στέλνει MP3 από YouTube (μέχρι 50MB)\n\n"
                 "Ή γράψε ελεύθερα οποιαδήποτε εντολή στα Ελληνικά/Αγγλικά."
             )
 
@@ -183,6 +243,35 @@ class TelegramBridge:
             return "📋 Εκκρεμείς εργασίες & υπενθυμίσεις:\n" + format_tasks_summary(
                 status="pending", category="all"
             )
+
+        if cmd == "/briefing":
+            from automation.scheduler import build_morning_briefing
+
+            return build_morning_briefing()
+
+        if cmd == "/mp3":
+            parts = text.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip().startswith(("http://", "https://")):
+                return "Χρήση: /mp3 <YouTube link>"
+
+            url = parts[1].strip()
+            send_telegram_message("⏳ Κατεβάζω και μετατρέπω σε MP3...")
+            temp_dir = ""
+            try:
+                from tools.youtube_mp3 import download_youtube_mp3
+
+                mp3_path, title, temp_dir = download_youtube_mp3(url)
+                size_mb = os.path.getsize(mp3_path) / (1024 * 1024)
+                if size_mb > 49:
+                    return f"⚠️ Το αρχείο ({size_mb:.1f} MB) ξεπερνά το όριο των 50 MB του Telegram."
+
+                ok = send_telegram_audio(mp3_path, title=title)
+                return "" if ok else "⚠️ Αποτυχία αποστολής του MP3 στο Telegram."
+            except Exception as e:
+                return f"⚠️ Σφάλμα μετατροπής YouTube σε MP3: {e}"
+            finally:
+                if temp_dir:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
 
         if cmd == "/eclass":
             from tools.eclass_imap import format_eclass_updates_summary
@@ -297,6 +386,22 @@ class TelegramBridge:
                         continue
 
                     text = (msg.get("text") or "").strip()
+                    if not text and "voice" in msg:
+                        file_id = msg["voice"].get("file_id")
+                        try:
+                            _send_typing_action(token, allowed_chat_id)
+                            text = transcribe_telegram_voice(file_id, token)
+                            send_telegram_message(
+                                f"🎤 Μετατροπή φωνής σε κείμενο:\n{text}",
+                                reply_to_message_id=msg.get("message_id"),
+                            )
+                        except Exception as e:
+                            logger.error("Σφάλμα κατά την μετατροπή φωνής: %s", redact_secrets(str(e)))
+                            send_telegram_message(
+                                "⚠️ Δεν μπόρεσα να μετατρέψω το φωνητικό μήνυμα.",
+                                reply_to_message_id=msg.get("message_id"),
+                            )
+                            continue
                     if not text:
                         continue
 

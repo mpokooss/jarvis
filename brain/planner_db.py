@@ -129,7 +129,7 @@ def add_task_record(
                 now.strftime("%Y-%m-%d %H:%M:%S"),
             ),
         )
-        return cur.lastrowid, True
+        return int(cur.lastrowid or 0), True
 
 
 def list_task_records(status: str = "pending", category: str = "all") -> list[dict]:

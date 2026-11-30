@@ -4,8 +4,7 @@ import string
 import threading
 from typing import Callable
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from brain.llm import get_llm
 from brain.memory import load_profile, update_memory
 from brain.time_utils import get_timezone_name, now_local
@@ -24,6 +23,10 @@ from tools.spotify import (
     get_spotify_devices,
     play_spotify,
     transfer_spotify_playback,
+    control_spotify_playback,
+    add_to_spotify_queue,
+    get_spotify_now_playing,
+    save_current_spotify_track
 )
 from tools.weather import get_weather
 from tools.web_search import search_internet
@@ -119,7 +122,11 @@ def _load_tools(headless: bool = False) -> list:
         get_weather,
         play_spotify,
         transfer_spotify_playback,
+        control_spotify_playback,
         get_spotify_devices,
+        add_to_spotify_queue,
+        get_spotify_now_playing,
+        save_current_spotify_track,
         add_task,
         list_tasks,
         complete_task,
@@ -172,7 +179,7 @@ def create_jarvis_agent(headless: bool = False) -> Callable[[str], str]:
 
     pending_tool_response = None
     pending_confirm_prompt = None
-    chat_history = [SystemMessage(content=build_system_prompt(headless=headless))]
+    chat_history: list[BaseMessage] = [SystemMessage(content=build_system_prompt(headless=headless))]
     jarvis_lock = threading.Lock()
 
     def execute_tool_response(initial_response) -> str:
@@ -221,7 +228,7 @@ def create_jarvis_agent(headless: bool = False) -> Callable[[str], str]:
                 raise
 
             if not next_response.tool_calls:
-                final_text = next_response.content or "Done, Sir."
+                final_text = str(next_response.content or "Done, Sir.")
                 chat_history.append(AIMessage(content=final_text))
                 chat_history[:] = trim_history(chat_history)
                 return final_text
@@ -300,7 +307,7 @@ def create_jarvis_agent(headless: bool = False) -> Callable[[str], str]:
 
             return execute_tool_response(response)
 
-        final_text = response.content or ""
+        final_text = str(response.content or "")
         chat_history.append(AIMessage(content=final_text))
         chat_history[:] = trim_history(chat_history)
         return final_text
