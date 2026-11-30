@@ -1,4 +1,6 @@
+import logging
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -13,11 +15,15 @@ from brain.planner_db import (
     init_db,
     set_task_apple_uid,
 )
+from brain.time_utils import local_naive_to_utc, now_local
 
 load_dotenv()
 init_db()
 
+logger = logging.getLogger(__name__)
+
 ICLOUD_CALDAV_URL = "https://caldav.icloud.com/"
+_apple_sync_lock = threading.Lock()
 
 CATEGORY_LABELS = {
     "assignment": "Εργασία",
@@ -80,21 +86,25 @@ def _get_target_calendar() -> caldav.Calendar:
         if (cal.name or "").strip().lower() == cal_name.lower():
             return cal
 
-    # Δημιουργία ξεχωριστού ημερολογίου "Jarvis" αν δεν υπάρχει ήδη
     try:
-        return principal.make_calendar(name=cal_name, supported_calendar_component_set=["VEVENT"])
+        return principal.make_calendar(
+            name=cal_name, supported_calendar_component_set=["VEVENT"]
+        )
     except Exception:
         if vevent_calendars:
             return vevent_calendars[0]
-        raise RuntimeError("No usable iCloud calendar found and could not create a new one.")
+        raise RuntimeError(
+            "No usable iCloud calendar found and could not create a new one."
+        )
 
 
 def _build_vevent_ics(task: dict, uid: str) -> str:
     local_due = datetime.strptime(task["due_at"], "%Y-%m-%d %H:%M")
-    now_local = datetime.now()
+    now = now_local()
 
-    start_utc = local_due.astimezone(timezone.utc)
-    end_utc = (local_due + timedelta(minutes=30)).astimezone(timezone.utc)
+    # Ασφαλής μετατροπή από ώρα Ελλάδας (Europe/Athens) σε UTC — δουλεύει σωστά και σε UTC servers
+    start_utc = local_naive_to_utc(local_due)
+    end_utc = local_naive_to_utc(local_due + timedelta(minutes=30))
     stamp_utc = datetime.now(timezone.utc)
 
     label = CATEGORY_LABELS.get(task.get("category", "todo"), "Task")
@@ -108,9 +118,7 @@ def _build_vevent_ics(task: dict, uid: str) -> str:
         desc_parts.append(task["notes"])
     description = "\n".join(desc_parts)
 
-    # Επιλογή alarms: για σύντομα reminders (<4 ώρες) μόνο στην ώρα τους,
-    # για όλα τα υπόλοιπα 1 μέρα πριν + 3 ώρες πριν (και στην ώρα τους)
-    remaining = local_due - now_local
+    remaining = local_due - now
     if task.get("category") == "reminder" and remaining <= timedelta(hours=4):
         triggers = ["PT0S"]
     else:
@@ -144,8 +152,9 @@ def _build_vevent_ics(task: dict, uid: str) -> str:
     return "\r\n".join(lines) + "\r\n"
 
 
-def sync_single_task_to_apple(task_id: int, calendar: Optional[caldav.Calendar] = None) -> bool:
-    """Ανεβάζει ένα συγκεκριμένο task στο Apple Calendar. Επιστρέφει True αν ανέβηκε."""
+def _sync_single_task_unlocked(
+    task_id: int, calendar: Optional[caldav.Calendar] = None
+) -> bool:
     if not is_apple_calendar_configured():
         return False
 
@@ -158,8 +167,7 @@ def sync_single_task_to_apple(task_id: int, calendar: Optional[caldav.Calendar] 
     except ValueError:
         return False
 
-    # Δεν ανεβάζουμε ήδη ληγμένα tasks
-    if due_dt < datetime.now() - timedelta(minutes=5):
+    if due_dt < now_local() - timedelta(minutes=5):
         return False
 
     cal = calendar or _get_target_calendar()
@@ -170,48 +178,60 @@ def sync_single_task_to_apple(task_id: int, calendar: Optional[caldav.Calendar] 
     return True
 
 
-def sync_pending_tasks_to_apple() -> int:
-    """Συγχρονίζει όλα τα pending tasks με προθεσμία που δεν έχουν ανέβει ακόμα στο iCloud."""
+def sync_single_task_to_apple(
+    task_id: int, calendar: Optional[caldav.Calendar] = None
+) -> bool:
+    """Thread-safe συγχρονισμός ενός task στο Apple Calendar."""
+    with _apple_sync_lock:
+        return _sync_single_task_unlocked(task_id, calendar=calendar)
+
+
+def sync_pending_tasks_to_apple() -> list[dict]:
+    """Thread-safe συγχρονισμός όλων των pending tasks με προθεσμία στο iCloud."""
     if not is_apple_calendar_configured():
-        return 0
+        return []
 
-    unsynced = get_unsynced_apple_tasks()
-    if not unsynced:
-        return 0
+    with _apple_sync_lock:
+        unsynced = get_unsynced_apple_tasks()
+        if not unsynced:
+            return []
 
-    now = datetime.now()
-    future_tasks = []
-    for t in unsynced:
-        try:
-            if datetime.strptime(t["due_at"], "%Y-%m-%d %H:%M") >= now - timedelta(minutes=5):
-                future_tasks.append(t)
-        except ValueError:
-            continue
+        now = now_local()
+        future_tasks = []
+        for t in unsynced:
+            try:
+                if datetime.strptime(t["due_at"], "%Y-%m-%d %H:%M") >= now - timedelta(
+                    minutes=5
+                ):
+                    future_tasks.append(t)
+            except ValueError:
+                continue
 
-    if not future_tasks:
-        return 0
+        if not future_tasks:
+            return []
 
-    cal = _get_target_calendar()
-    synced_count = 0
-    for t in future_tasks:
-        if sync_single_task_to_apple(t["id"], calendar=cal):
-            synced_count += 1
+        cal = _get_target_calendar()
+        synced_tasks = []
+        for t in future_tasks:
+            if _sync_single_task_unlocked(t["id"], calendar=cal):
+                synced_tasks.append(t)
 
-    return synced_count
+        return synced_tasks
 
 
 def delete_task_from_apple(apple_uid: str) -> bool:
     """Διαγράφει ένα event από το Apple Calendar με βάση το UID του."""
     if not apple_uid or not is_apple_calendar_configured():
         return False
-    try:
-        cal = _get_target_calendar()
-        event = cal.event_by_uid(apple_uid)
-        event.delete()
-        return True
-    except Exception as e:
-        print(f"[Apple Calendar Delete Warning]: {e}")
-        return False
+    with _apple_sync_lock:
+        try:
+            cal = _get_target_calendar()
+            event = cal.event_by_uid(apple_uid)
+            event.delete()
+            return True
+        except Exception as e:
+            logger.warning("Apple Calendar delete warning for UID %s: %s", apple_uid, e)
+            return False
 
 
 @tool
@@ -224,10 +244,10 @@ def sync_apple_calendar() -> str:
         return "Apple Calendar is not configured. Add ICLOUD_EMAIL and ICLOUD_APP_PASSWORD to .env."
 
     try:
-        count = sync_pending_tasks_to_apple()
-        if count == 0:
+        synced = sync_pending_tasks_to_apple()
+        if not synced:
             return "Apple Calendar is already up to date, Sir."
-        return f"Synced {count} upcoming item(s) to your Apple Calendar (Jarvis), Sir."
+        return f"Synced {len(synced)} upcoming item(s) to your Apple Calendar (Jarvis), Sir."
     except AppleCalendarAuthError as e:
         return f"Apple Calendar authentication failed: {str(e)}"
     except Exception as e:

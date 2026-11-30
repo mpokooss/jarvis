@@ -8,16 +8,53 @@ import pygetwindow as gw
 from AppOpener import open as open_app
 from langchain_core.tools import tool
 
+# Προστασία από indirect prompt injection: αποκλεισμός shells και επικίνδυνων εργαλείων συστήματος
+BLOCKED_APP_TOKENS = {
+    "cmd",
+    "command prompt",
+    "powershell",
+    "pwsh",
+    "terminal",
+    "windows terminal",
+    "wt",
+    "bash",
+    "wsl",
+    "regedit",
+    "registry",
+    "mshta",
+    "wscript",
+    "cscript",
+    "rundll32",
+    "diskpart",
+    "schtasks",
+    "netsh",
+    "control panel",
+}
+
+
+def _is_blocked_app(app_name: str) -> bool:
+    lowered = app_name.strip().lower()
+    if lowered in BLOCKED_APP_TOKENS:
+        return True
+    words = set(lowered.replace(".exe", "").split())
+    return any(
+        token in words or (len(token) >= 4 and token in lowered)
+        for token in BLOCKED_APP_TOKENS
+    )
+
 
 @tool
 def launch_application(app_name: str) -> str:
     """
-    Use this tool to open ANY application on the computer by its name
-    (e.g., Spotify, Calculator, Word, Chrome).
+    Use this tool to open ANY normal desktop application on the computer by its name
+    (e.g., Spotify, Calculator, Word, Chrome). System shells are restricted for security.
     """
     app_name = app_name.strip()
     if not app_name:
         return "Please specify an application name, Sir."
+
+    if _is_blocked_app(app_name):
+        return f"Security policy blocked launching restricted system tool '{app_name}', Sir."
 
     try:
         open_app(app_name, match_closest=True, output=False, throw_error=True)
@@ -101,12 +138,12 @@ def press_shortcut(keys: str, target_window: str = "") -> str:
         if not key_list or any(key not in allowed_keys for key in key_list):
             return "Shortcut rejected. It contains unsupported or restricted keys."
 
-        # Αν δόθηκε συγκεκριμένο παράθυρο, φέρτο μπροστά
         target_window = target_window.strip()
         if target_window:
             matches = [
                 w for w in gw.getAllWindows()
-                if target_window.lower() in w.title.lower() and "j.a.r.v.i.s" not in w.title.lower()
+                if target_window.lower() in w.title.lower()
+                and "j.a.r.v.i.s" not in w.title.lower()
             ]
             if not matches:
                 return f"Could not find an open window matching '{target_window}', Sir."
@@ -116,8 +153,6 @@ def press_shortcut(keys: str, target_window: str = "") -> str:
             win.activate()
             time.sleep(0.25)
         else:
-            # Αλλιώς, αν ενεργό είναι το παράθυρο του Jarvis, ελαχιστοποίησέ το
-            # ώστε η συντόμευση να πάει στο προηγούμενο ενεργό παράθυρο
             active = gw.getActiveWindow()
             if active and "j.a.r.v.i.s" in active.title.lower():
                 active.minimize()
@@ -127,6 +162,7 @@ def press_shortcut(keys: str, target_window: str = "") -> str:
         return f"Sir, I have executed the shortcut: {'+'.join(key_list)}."
     except Exception as e:
         return f"Error pressing shortcut: {str(e)}"
+
 
 @tool
 def play_youtube(search_query: str) -> str:
@@ -139,7 +175,6 @@ def play_youtube(search_query: str) -> str:
         return "Please provide a video or song name for YouTube, Sir."
 
     try:
-        # Lazy import ώστε η εφαρμογή να μην κρασάρει στην εκκίνηση χωρίς internet
         import pywhatkit
 
         pywhatkit.playonyt(cleaned_query)
@@ -163,7 +198,6 @@ def system_power(action: str) -> str:
             subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], check=True)
             return "The workstation has been locked, Sir."
         if normalized_action == "sleep":
-            # SetSuspendState(bHibernate=False, bForce=True, bWakeupEventsDisabled=False)
             ok = ctypes.windll.powrprof.SetSuspendState(False, True, False)
             if not ok:
                 return "Failed to enter sleep mode, Sir."

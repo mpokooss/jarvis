@@ -1,10 +1,17 @@
 import copy
 import json
+import logging
+import os
+import threading
 from pathlib import Path
+
 from langchain_core.tools import tool
+
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROFILE_FILE = PROJECT_ROOT / "profile.json"
+_memory_lock = threading.Lock()
 
 SCALAR_CATEGORIES = {"Name", "Age", "Location", "Occupation"}
 LIST_CATEGORIES = {
@@ -60,25 +67,26 @@ DEFAULT_PROFILE = {
 
 def load_profile() -> dict:
     """Loads the user profile safely. Falls back to defaults if missing or corrupted."""
-    profile = copy.deepcopy(DEFAULT_PROFILE)
+    with _memory_lock:
+        profile = copy.deepcopy(DEFAULT_PROFILE)
 
-    if PROFILE_FILE.exists():
-        try:
-            with open(PROFILE_FILE, "r", encoding="utf-8") as f:
-                saved_profile = json.load(f)
-            if isinstance(saved_profile, dict):
-                profile.update(saved_profile)
-        except (json.JSONDecodeError, OSError) as e:
-            print(f"[Memory System Warning]: Could not read profile.json ({e}). Using defaults.")
+        if PROFILE_FILE.exists():
+            try:
+                with open(PROFILE_FILE, "r", encoding="utf-8") as f:
+                    saved_profile = json.load(f)
+                if isinstance(saved_profile, dict):
+                    profile.update(saved_profile)
+            except (json.JSONDecodeError, OSError) as e:
+                logger.warning("Could not read profile.json (%s). Using defaults.", e)
 
-    for category in LIST_CATEGORIES:
-        value = profile.get(category)
-        if value is None:
-            profile[category] = []
-        elif not isinstance(value, list):
-            profile[category] = [str(value)]
+        for category in LIST_CATEGORIES:
+            value = profile.get(category)
+            if value is None:
+                profile[category] = []
+            elif not isinstance(value, list):
+                profile[category] = [str(value)]
 
-    return profile
+        return profile
 
 
 @tool
@@ -95,25 +103,49 @@ def update_memory(category: str, information: str) -> str:
     information = information.strip()
 
     if not canonical_category:
-        return f"Memory update rejected. Accepted categories are: {', '.join(sorted(ALLOWED_CATEGORIES))}."
+        return (
+            f"Memory update rejected. Accepted categories are: "
+            f"{', '.join(sorted(ALLOWED_CATEGORIES))}."
+        )
 
     if not information:
         return "Memory update rejected. Information cannot be empty."
 
-    print(f"[Memory System]: New entry -> Category: {canonical_category} | Info: {information}")
+    logger.info("Memory update -> Category: %s | Info: %s", canonical_category, information)
 
-    profile = load_profile()
+    with _memory_lock:
+        profile = copy.deepcopy(DEFAULT_PROFILE)
+        if PROFILE_FILE.exists():
+            try:
+                with open(PROFILE_FILE, "r", encoding="utf-8") as f:
+                    saved = json.load(f)
+                if isinstance(saved, dict):
+                    profile.update(saved)
+            except (json.JSONDecodeError, OSError):
+                pass
 
-    if canonical_category in SCALAR_CATEGORIES:
-        profile[canonical_category] = information
-    elif canonical_category in LIST_CATEGORIES:
-        if information not in profile[canonical_category]:
-            profile[canonical_category].append(information)
+        for cat in LIST_CATEGORIES:
+            val = profile.get(cat)
+            if val is None:
+                profile[cat] = []
+            elif not isinstance(val, list):
+                profile[cat] = [str(val)]
 
-    try:
-        with open(PROFILE_FILE, "w", encoding="utf-8") as f:
-            json.dump(profile, f, ensure_ascii=False, indent=4)
-    except OSError as e:
-        return f"Failed to save memory to disk: {str(e)}"
+        if canonical_category in SCALAR_CATEGORIES:
+            profile[canonical_category] = information
+        elif canonical_category in LIST_CATEGORIES:
+            if information not in profile[canonical_category]:
+                profile[canonical_category].append(information)
+
+        # Atomic write ώστε να μην καταστραφεί το profile.json σε απότομο crash
+        tmp_path = PROFILE_FILE.with_suffix(".json.tmp")
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(profile, f, ensure_ascii=False, indent=4)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, PROFILE_FILE)
+        except OSError as e:
+            return f"Failed to save memory to disk: {str(e)}"
 
     return "The information was successfully saved to permanent memory."

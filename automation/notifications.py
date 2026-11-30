@@ -1,5 +1,14 @@
+import logging
+import sys
+
+logger = logging.getLogger(__name__)
+
+
 def send_windows_notification(title: str, message: str, url: str = "") -> None:
-    """Εμφανίζει Windows toast ειδοποίηση κάτω δεξιά στην οθόνη."""
+    """Εμφανίζει Windows toast ειδοποίηση κάτω δεξιά στην οθόνη (no-op σε Linux/headless)."""
+    if sys.platform != "win32":
+        return
+
     clean_title = (title or "J.A.R.V.I.S.").strip()[:80]
     clean_msg = (message or "").strip()[:240]
 
@@ -19,4 +28,4 @@ def send_windows_notification(title: str, message: str, url: str = "") -> None:
 
         toast.show()
     except Exception as e:
-        print(f"[Notification Fallback] {clean_title}: {clean_msg} (err={e})")
+        logger.warning("Windows notification fallback (%s: %s) err=%s", clean_title, clean_msg, e)

@@ -3,6 +3,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
+from brain.time_utils import now_local
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DB_PATH = PROJECT_ROOT / "jarvis_planner.db"
 
@@ -10,11 +12,14 @@ DB_PATH = PROJECT_ROOT / "jarvis_planner.db"
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 15000")
     return conn
 
 
 def init_db() -> None:
     with _connect() as conn:
+        # WAL mode για σταθερή ταυτόχρονη πρόσβαση από GUI, Scheduler και Telegram
+        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS tasks (
@@ -48,7 +53,6 @@ def init_db() -> None:
             )
             """
         )
-
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS sync_state (
@@ -66,6 +70,7 @@ def init_db() -> None:
                 "ALTER TABLE tasks ADD COLUMN apple_event_uid TEXT NOT NULL DEFAULT ''"
             )
 
+
 def add_task_record(
     title: str,
     category: str = "todo",
@@ -75,7 +80,7 @@ def add_task_record(
     external_uid: Optional[str] = None,
 ) -> tuple[int, bool]:
     """Προσθέτει task. Επιστρέφει (task_id, is_new)."""
-    now = datetime.now()
+    now = now_local()
     notified_24h = 0
     notified_3h = 0
     notified_due = 0
@@ -148,14 +153,14 @@ def list_task_records(status: str = "pending", category: str = "all") -> list[di
 def update_task_status(task_id: int, status: str) -> bool:
     with _connect() as conn:
         cur = conn.execute(
-            "UPDATE tasks SET status = ? WHERE id = ?", (status, task_id)
+            "UPDATE tasks SET status = ? WHERE id = ?", (status, int(task_id))
         )
         return cur.rowcount > 0
 
 
 def delete_task_record(task_id: int) -> bool:
     with _connect() as conn:
-        cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        cur = conn.execute("DELETE FROM tasks WHERE id = ?", (int(task_id),))
         return cur.rowcount > 0
 
 
@@ -163,13 +168,19 @@ def mark_task_notified(task_id: int, flag: str) -> None:
     if flag not in {"notified_24h", "notified_3h", "notified_due"}:
         return
     with _connect() as conn:
-        conn.execute(f"UPDATE tasks SET {flag} = 1 WHERE id = ?", (task_id,))
+        conn.execute(f"UPDATE tasks SET {flag} = 1 WHERE id = ?", (int(task_id),))
 
 
 def has_any_eclass_updates() -> bool:
     with _connect() as conn:
         row = conn.execute("SELECT 1 FROM eclass_updates LIMIT 1").fetchone()
         return row is not None
+
+
+def count_eclass_updates() -> int:
+    with _connect() as conn:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM eclass_updates").fetchone()
+        return int(row["cnt"]) if row else 0
 
 
 def save_eclass_update(
@@ -206,11 +217,12 @@ def get_eclass_updates_records(kind: str = "all", limit: int = 10) -> list[dict]
         query += " AND kind = ?"
         params.append(kind)
     query += " ORDER BY received_at DESC, id DESC LIMIT ?"
-    params.append(limit)
+    params.append(int(limit))
 
     with _connect() as conn:
         rows = conn.execute(query, params).fetchall()
         return [dict(row) for row in rows]
+
 
 def get_eclass_update_by_id(update_id: int) -> Optional[dict]:
     with _connect() as conn:
@@ -218,6 +230,7 @@ def get_eclass_update_by_id(update_id: int) -> Optional[dict]:
             "SELECT * FROM eclass_updates WHERE id = ?", (int(update_id),)
         ).fetchone()
         return dict(row) if row else None
+
 
 def get_sync_state(key: str) -> str:
     with _connect() as conn:
@@ -237,6 +250,7 @@ def set_sync_state(key: str, value: str) -> None:
             """,
             (key, value),
         )
+
 
 def get_task_by_id(task_id: int) -> Optional[dict]:
     with _connect() as conn:
@@ -265,4 +279,12 @@ def set_task_apple_uid(task_id: int, apple_uid: str) -> None:
         conn.execute(
             "UPDATE tasks SET apple_event_uid = ? WHERE id = ?",
             (apple_uid, int(task_id)),
+        )
+
+
+def clear_task_apple_uid(task_id: int) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE tasks SET apple_event_uid = '' WHERE id = ?",
+            (int(task_id),),
         )

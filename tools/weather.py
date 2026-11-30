@@ -16,7 +16,11 @@ def get_weather(location: str) -> str:
 
     try:
         safe_location = quote(cleaned_location)
-        response = requests.get(f"https://wttr.in/{safe_location}?format=3", timeout=10)
+        response = requests.get(
+            f"https://wttr.in/{safe_location}?format=3",
+            headers={"User-Agent": "curl/8.0"},
+            timeout=10,
+        )
         response.raise_for_status()
         result = response.text.strip()
 

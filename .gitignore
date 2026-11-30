@@ -1,20 +1,28 @@
 # Virtual environment
 venv/
+.venv/
 env/
 
 # Python cache
 __pycache__/
 *.py[cod]
 *.log
+jarvis.log*
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 
+# IDE & Audit
+.vscode/
+jarvis_audit.txt
+
 # Secrets & personal data
 .env
 profile.json
+profile.json.tmp
 .spotify_cache
-# Temporary audio files
 temp_response.mp3
 jarvis_planner.db
-*.pyc
+*.db-wal
+*.db-shm
+*.db-journal

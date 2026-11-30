@@ -1,16 +1,19 @@
 import difflib
+import logging
 import os
 import re
+import sys
 import unicodedata
 from pathlib import Path
 
+import spotipy
 from dotenv import load_dotenv
 from langchain_core.tools import tool
-import spotipy
 from spotipy.exceptions import SpotifyException
 from spotipy.oauth2 import SpotifyOAuth
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CACHE_PATH = PROJECT_ROOT / ".spotify_cache"
@@ -45,6 +48,12 @@ def _normalize_text(text: str) -> str:
     return re.sub(r"[\s_\-]+", " ", without_accents).strip()
 
 
+def _is_headless() -> bool:
+    env_flag = os.getenv("HEADLESS", "").strip().lower() in {"1", "true", "yes"}
+    no_tty = not sys.stdin or not sys.stdin.isatty()
+    return env_flag or no_tty
+
+
 def _get_spotify_client() -> spotipy.Spotify:
     client_id = os.getenv("SPOTIPY_CLIENT_ID")
     client_secret = os.getenv("SPOTIPY_CLIENT_SECRET")
@@ -55,13 +64,23 @@ def _get_spotify_client() -> spotipy.Spotify:
             "Missing SPOTIPY_CLIENT_ID or SPOTIPY_CLIENT_SECRET in .env file."
         )
 
+    headless = _is_headless()
     auth_manager = SpotifyOAuth(
         client_id=client_id,
         client_secret=client_secret,
         redirect_uri=redirect_uri,
         scope=SCOPES,
         cache_path=str(CACHE_PATH),
+        open_browser=not headless,
     )
+
+    # Σε headless server δεν επιτρέπουμε να παγώσει περιμένοντας interactive OAuth input()
+    if headless and not auth_manager.cache_handler.get_cached_token():
+        raise RuntimeError(
+            "Spotify cache (.spotify_cache) is missing on this headless server. "
+            "Authenticate once on your PC and copy '.spotify_cache' to the server."
+        )
+
     return spotipy.Spotify(auth_manager=auth_manager)
 
 
@@ -81,7 +100,10 @@ def _find_device(sp: spotipy.Spotify, device_name: str = ""):
             mapped_type = DEVICE_TYPE_ALIASES.get(token)
             if mapped_type:
                 for dev in devices:
-                    if dev["type"].lower() == mapped_type or mapped_type in _normalize_text(dev["name"]):
+                    if (
+                        dev["type"].lower() == mapped_type
+                        or mapped_type in _normalize_text(dev["name"])
+                    ):
                         return dev, devices
 
         for token in tokens:
@@ -107,9 +129,13 @@ def _format_devices(devices: list) -> str:
     )
 
 
-def _score_spotify_item(item: dict, idx: int, total: int, query: str, artist: str = "") -> float:
+def _score_spotify_item(
+    item: dict, idx: int, total: int, query: str, artist: str = ""
+) -> float:
     title = _normalize_text(item.get("name", ""))
-    artists_str = " ".join(_normalize_text(a.get("name", "")) for a in item.get("artists") or [])
+    artists_str = " ".join(
+        _normalize_text(a.get("name", "")) for a in item.get("artists") or []
+    )
     combined = f"{title} {artists_str}".strip()
 
     norm_query = _normalize_text(query)
@@ -225,7 +251,7 @@ def play_spotify(
             f"{it.get('name')} - {', '.join(a.get('name', '') for a in it.get('artists', []))}"
             for it in items[:5]
         ]
-        print(f"[SPOTIFY SEARCH]: {preview}")
+        logger.info("[SPOTIFY SEARCH]: %s", preview)
 
         item = max(
             enumerate(items),

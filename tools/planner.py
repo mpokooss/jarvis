@@ -1,17 +1,21 @@
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from langchain_core.tools import tool
 
+from langchain_core.tools import tool
+from typing import Optional
+from automation.telegram_bot import send_telegram_message
 from brain.planner_db import (
     add_task_record,
+    clear_task_apple_uid,
     delete_task_record,
     get_task_by_id,
     init_db,
     list_task_records,
     update_task_status,
 )
-
+from brain.time_utils import now_local, to_local_naive
 from tools.apple_calendar import (
     delete_task_from_apple,
     is_apple_calendar_configured,
@@ -19,6 +23,7 @@ from tools.apple_calendar import (
 )
 
 init_db()
+logger = logging.getLogger(__name__)
 
 VALID_CATEGORIES = {"todo", "reminder", "assignment", "exercise", "event"}
 
@@ -31,7 +36,7 @@ def format_countdown(due_at: str) -> str:
     except ValueError:
         return due_at
 
-    delta = due_dt - datetime.now()
+    delta = due_dt - now_local()
     total_minutes = int(delta.total_seconds() // 60)
 
     if total_minutes < 0:
@@ -52,22 +57,127 @@ def format_countdown(due_at: str) -> str:
     return f"σε {' '.join(parts)} ({due_at})"
 
 
-def _parse_ics_datetime(raw_value: str) -> str:
+def _parse_ics_exact_datetime(raw_value: str) -> Optional[datetime]:
     val = raw_value.strip()
     try:
         if val.endswith("Z") and "T" in val:
             dt = datetime.strptime(val, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-            local_dt = dt.astimezone().replace(tzinfo=None)
-            return local_dt.strftime("%Y-%m-%d %H:%M")
-        if "T" in val:
-            dt = datetime.strptime(val[:15], "%Y%m%dT%H%M%S")
-            return dt.strftime("%Y-%m-%d %H:%M")
+            return to_local_naive(dt)
+        if "T" in val and len(val) >= 15:
+            return datetime.strptime(val[:15], "%Y%m%dT%H%M%S")
         if len(val) == 8 and val.isdigit():
-            dt = datetime.strptime(val, "%Y%m%d").replace(hour=23, minute=59)
-            return dt.strftime("%Y-%m-%d %H:%M")
+            return datetime.strptime(val, "%Y%m%d").replace(hour=23, minute=59)
     except ValueError:
         pass
-    return ""
+    return None
+
+
+def _parse_ics_datetime(raw_value: str) -> str:
+    dt = _parse_ics_exact_datetime(raw_value)
+    return dt.strftime("%Y-%m-%d %H:%M") if dt else ""
+
+
+def import_ics_content(raw_text: str, source_name: str = "eClass iCal") -> dict:
+    """Εισάγει συμβάντα από κείμενο .ics στη βάση χωρίς διπλότυπα και χωρίς ψεύτικες ημερομηνίες eClass."""
+    unfolded = re.sub(r"\r?\n[ \t]", "", raw_text)
+    events = re.findall(r"BEGIN:VEVENT(.*?)END:VEVENT", unfolded, flags=re.DOTALL)
+
+    if not events:
+        return {
+            "imported": 0,
+            "skipped_dup": 0,
+            "skipped_old": 0,
+            "skipped_no_deadline": 0,
+            "new_items": [],
+            "message": f"No calendar events found inside '{source_name}'.",
+        }
+
+    imported = 0
+    skipped_old = 0
+    skipped_dup = 0
+    skipped_no_deadline = 0
+    new_items = []
+    fetch_now = now_local()
+    cutoff = fetch_now - timedelta(hours=12)
+
+    for block in events:
+        # Αφαίρεση εσωτερικών VALARM blocks ώστε να μην υπερισχύουν τα πεδία τους
+        clean_block = re.sub(
+            r"BEGIN:VALARM.*?END:VALARM", "", block, flags=re.DOTALL
+        )
+        fields = {}
+        for line in clean_block.splitlines():
+            if ":" not in line:
+                continue
+            key_part, val = line.split(":", 1)
+            key = key_part.split(";", 1)[0].strip().upper()
+            fields[key] = val.strip()
+
+        summary = _unescape_ics(fields.get("SUMMARY", ""))
+        if not summary:
+            continue
+
+        raw_dt = _parse_ics_exact_datetime(
+            fields.get("DTSTART", "")
+        ) or _parse_ics_exact_datetime(fields.get("DTEND", ""))
+
+        if raw_dt is None:
+            skipped_no_deadline += 1
+            continue
+
+        # Bug του Open eClass: εργασίες χωρίς προθεσμία παίρνουν DTSTART = τρέχον δευτερόλεπτο
+        if abs((raw_dt - fetch_now).total_seconds()) <= 120:
+            skipped_no_deadline += 1
+            continue
+
+        if raw_dt < cutoff:
+            skipped_old += 1
+            continue
+
+        due_at = raw_dt.strftime("%Y-%m-%d %H:%M")
+        description = _unescape_ics(fields.get("DESCRIPTION", ""))
+        norm_summary = re.sub(r"\s+", " ", summary).strip().lower()
+        uid = fields.get("UID") or f"ics:{norm_summary}|{due_at}"
+
+        lower_text = f"{summary} {description}".lower()
+        if any(w in lower_text for w in ("εργασ", "assignment", "παράδοσ", "παραδοσ")):
+            category = "assignment"
+        elif any(w in lower_text for w in ("άσκησ", "ασκησ", "exercise", "quiz", "τεστ")):
+            category = "exercise"
+        else:
+            category = "event"
+
+        task_id, is_new = add_task_record(
+            title=summary,
+            category=category,
+            due_at=due_at,
+            notes=description[:400],
+            external_uid=f"eclass_ics:{uid}",
+        )
+        if is_new:
+            imported += 1
+            new_items.append(
+                {
+                    "id": task_id,
+                    "title": summary,
+                    "category": category,
+                    "due_at": due_at,
+                }
+            )
+        else:
+            skipped_dup += 1
+
+    return {
+        "imported": imported,
+        "skipped_dup": skipped_dup,
+        "skipped_old": skipped_old,
+        "skipped_no_deadline": skipped_no_deadline,
+        "new_items": new_items,
+        "message": (
+            f"Imported {imported} upcoming item(s) from '{source_name}' "
+            f"(skipped {skipped_dup} duplicates, {skipped_old} past, {skipped_no_deadline} without real deadline)."
+        ),
+    }
 
 
 def _unescape_ics(text: str) -> str:
@@ -78,6 +188,42 @@ def _unescape_ics(text: str) -> str:
         .replace("\\\\", "\\")
         .strip()
     )
+
+
+def format_tasks_summary(
+    status: str = "pending", category: str = "all", days_ahead: int = 0
+) -> str:
+    """Επιστρέφει έτοιμη μορφοποιημένη λίστα tasks (χρησιμοποιείται από LLM tool και Telegram /tasks)."""
+    tasks = list_task_records(
+        status=status.strip().lower(),
+        category=category.strip().lower(),
+    )
+
+    if days_ahead and int(days_ahead) > 0:
+        cutoff = now_local() + timedelta(days=int(days_ahead))
+        filtered = []
+        for t in tasks:
+            if not t["due_at"]:
+                continue
+            try:
+                dt = datetime.strptime(t["due_at"], "%Y-%m-%d %H:%M")
+                if dt <= cutoff:
+                    filtered.append(t)
+            except ValueError:
+                pass
+        tasks = filtered
+
+    if not tasks:
+        return "No matching tasks or deadlines found."
+
+    lines = []
+    for t in tasks:
+        course_part = f" ({t['course']})" if t["course"] else ""
+        countdown = format_countdown(t["due_at"])
+        lines.append(
+            f"#{t['id']} [{t['category']}/{t['status']}] {t['title']}{course_part} — {countdown}"
+        )
+    return "\n".join(lines)
 
 
 @tool
@@ -124,11 +270,15 @@ def add_task(
         try:
             if sync_single_task_to_apple(task_id):
                 apple_note = " (Synced to Apple Calendar)"
+                send_telegram_message(
+                    f"📅 Προστέθηκε στο Apple Calendar:\n• {cleaned_title} — μέχρι {cleaned_due}"
+                )
         except Exception as e:
-            print(f"[Apple Calendar Sync Warning]: {e}")
+            logger.warning("Apple Calendar sync warning on add_task #%s: %s", task_id, e)
 
     countdown = format_countdown(cleaned_due)
     return f"Saved #{task_id} [{cat}]: '{cleaned_title}' | {countdown}.{apple_note}"
+
 
 @tool
 def list_tasks(status: str = "pending", category: str = "all", days_ahead: int = 0) -> str:
@@ -138,44 +288,21 @@ def list_tasks(status: str = "pending", category: str = "all", days_ahead: int =
     - category: 'all', 'todo', 'reminder', 'assignment', 'exercise', or 'event'.
     - days_ahead: if > 0, returns only tasks due within the next N days.
     """
-    tasks = list_task_records(
-        status=status.strip().lower(),
-        category=category.strip().lower(),
-    )
-
-    if days_ahead and int(days_ahead) > 0:
-        cutoff = datetime.now() + timedelta(days=int(days_ahead))
-        filtered = []
-        for t in tasks:
-            if not t["due_at"]:
-                continue
-            try:
-                dt = datetime.strptime(t["due_at"], "%Y-%m-%d %H:%M")
-                if dt <= cutoff:
-                    filtered.append(t)
-            except ValueError:
-                pass
-        tasks = filtered
-
-    if not tasks:
-        return "No matching tasks or deadlines found."
-
-    lines = []
-    for t in tasks:
-        course_part = f" ({t['course']})" if t["course"] else ""
-        countdown = format_countdown(t["due_at"])
-        lines.append(
-            f"#{t['id']} [{t['category']}/{t['status']}] {t['title']}{course_part} — {countdown}"
-        )
-    return "\n".join(lines)
+    return format_tasks_summary(status=status, category=category, days_ahead=days_ahead)
 
 
 @tool
 def complete_task(task_id: int) -> str:
-    """Marks a task, assignment, exercise, or reminder as completed by its numeric ID."""
+    """Marks a task, assignment, exercise, or reminder as completed by its numeric ID (and removes its iPhone alarm)."""
+    task = get_task_by_id(int(task_id))
     ok = update_task_status(int(task_id), "done")
     if not ok:
         return f"Task #{task_id} was not found."
+
+    if task and task.get("apple_event_uid"):
+        if delete_task_from_apple(task["apple_event_uid"]):
+            clear_task_apple_uid(int(task_id))
+
     return f"Task #{task_id} has been marked as completed."
 
 
@@ -192,92 +319,6 @@ def delete_task(task_id: int) -> str:
 
     return f"Task #{task_id} has been deleted."
 
-
-def import_ics_content(raw_text: str, source_name: str = "eClass iCal") -> dict:
-    """Εισάγει συμβάντα από κείμενο .ics στη βάση χωρίς διπλότυπα."""
-    unfolded = re.sub(r"\r?\n[ \t]", "", raw_text)
-    events = re.findall(r"BEGIN:VEVENT(.*?)END:VEVENT", unfolded, flags=re.DOTALL)
-
-    if not events:
-        return {
-            "imported": 0,
-            "skipped_dup": 0,
-            "skipped_old": 0,
-            "new_items": [],
-            "message": f"No calendar events found inside '{source_name}'.",
-        }
-
-    imported = 0
-    skipped_old = 0
-    skipped_dup = 0
-    new_items = []
-    cutoff = datetime.now() - timedelta(hours=12)
-
-    for block in events:
-        fields = {}
-        for line in block.splitlines():
-            if ":" not in line:
-                continue
-            key_part, val = line.split(":", 1)
-            key = key_part.split(";", 1)[0].strip().upper()
-            fields[key] = val.strip()
-
-        summary = _unescape_ics(fields.get("SUMMARY", ""))
-        if not summary:
-            continue
-
-        due_at = _parse_ics_datetime(fields.get("DTSTART", "")) or _parse_ics_datetime(
-            fields.get("DTEND", "")
-        )
-        if due_at:
-            try:
-                if datetime.strptime(due_at, "%Y-%m-%d %H:%M") < cutoff:
-                    skipped_old += 1
-                    continue
-            except ValueError:
-                pass
-
-        description = _unescape_ics(fields.get("DESCRIPTION", ""))
-        uid = fields.get("UID") or f"ics:{summary}:{due_at}"
-
-        lower_text = f"{summary} {description}".lower()
-        if any(w in lower_text for w in ("εργασ", "assignment", "παράδοσ", "παραδοσ")):
-            category = "assignment"
-        elif any(w in lower_text for w in ("άσκησ", "ασκησ", "exercise", "quiz", "τεστ")):
-            category = "exercise"
-        else:
-            category = "event"
-
-        task_id, is_new = add_task_record(
-            title=summary,
-            category=category,
-            due_at=due_at,
-            notes=description[:400],
-            external_uid=f"eclass_ics:{uid}",
-        )
-        if is_new:
-            imported += 1
-            new_items.append(
-                {
-                    "id": task_id,
-                    "title": summary,
-                    "category": category,
-                    "due_at": due_at,
-                }
-            )
-        else:
-            skipped_dup += 1
-
-    return {
-        "imported": imported,
-        "skipped_dup": skipped_dup,
-        "skipped_old": skipped_old,
-        "new_items": new_items,
-        "message": (
-            f"Imported {imported} upcoming item(s) from '{source_name}' "
-            f"(skipped {skipped_dup} duplicates, {skipped_old} past events)."
-        ),
-    }
 
 
 @tool
